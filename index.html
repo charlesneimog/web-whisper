@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Private, in-browser speech transcription with Whisper and Transformers.js">
+    <title>Whisper in your browser</title>
+    <link rel="stylesheet" href="css/style.css">
+    <!-- Reloads once on first use so SharedArrayBuffer/WASM threads are enabled. -->
+    <script src="coi-serviceworker.js"></script>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="hero">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">W</span>
+          <div>
+            <h1>Whisper</h1>
+            <p>Private, on-device transcription</p>
+          </div>
+        </div>
+        <div class="header-actions">
+          <span id="backend-badge" class="badge">Detecting backend</span>
+          <button id="theme-button" class="icon-button" type="button" aria-label="Switch to light theme" title="Switch theme">
+            <span class="theme-icon" aria-hidden="true">☼</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="workspace">
+        <div class="control-column">
+          <section class="card audio-card" aria-labelledby="audio-heading">
+            <div class="section-heading">
+              <div>
+                <span class="step">01</span>
+                <h2 id="audio-heading">Audio</h2>
+              </div>
+              <span id="file-name" class="file-name">No file selected</span>
+            </div>
+
+            <label id="drop-zone" class="drop-zone" for="file-input">
+              <input id="file-input" type="file" accept="audio/*,.wav,.mp3,.ogg,.webm,.m4a,.aac,.flac">
+              <span class="upload-icon" aria-hidden="true">↑</span>
+              <span class="drop-copy"><strong>Drop audio here</strong><small>or click to browse</small></span>
+            </label>
+
+            <div id="audio-panel" class="audio-panel" hidden>
+              <audio id="audio-player" controls preload="metadata"></audio>
+              <dl class="metadata">
+                <div><dt>Duration</dt><dd id="meta-duration">—</dd></div>
+                <div><dt>Sample rate</dt><dd id="meta-rate">—</dd></div>
+                <div><dt>Channels</dt><dd id="meta-channels">—</dd></div>
+              </dl>
+            </div>
+          </section>
+
+          <section class="card settings-card" aria-labelledby="settings-heading">
+            <div class="section-heading">
+              <div>
+                <span class="step">02</span>
+                <h2 id="settings-heading">Settings</h2>
+              </div>
+            </div>
+
+            <div class="controls-grid">
+          <label>Language
+            <select id="language-select">
+              <option value="" selected>Auto-detect</option>
+              <option value="english">English</option>
+              <option value="portuguese">Portuguese</option>
+              <option value="spanish">Spanish</option>
+              <option value="french">French</option>
+              <option value="german">German</option>
+              <option value="italian">Italian</option>
+              <option value="dutch">Dutch</option>
+              <option value="polish">Polish</option>
+              <option value="russian">Russian</option>
+              <option value="ukrainian">Ukrainian</option>
+              <option value="turkish">Turkish</option>
+              <option value="arabic">Arabic</option>
+              <option value="hindi">Hindi</option>
+              <option value="chinese">Chinese</option>
+              <option value="japanese">Japanese</option>
+              <option value="korean">Korean</option>
+            </select>
+          </label>
+
+          <label>Task
+            <select id="task-select">
+              <option value="transcribe" selected>Transcribe</option>
+              <option value="translate">Translate to English</option>
+            </select>
+          </label>
+
+          <label class="checkbox-label" title="Include segment timestamps">
+            <input id="timestamps-checkbox" type="checkbox">
+            <span>Show timestamps</span>
+          </label>
+            </div>
+
+            <div class="button-row">
+              <button id="load-model-button" class="button secondary" type="button">Load model</button>
+              <button id="transcribe-button" class="button primary" type="button" disabled>Transcribe</button>
+            </div>
+
+            <div class="status-block" aria-live="polite" aria-atomic="true">
+              <div class="status-line">
+                <span class="status-message">
+                  <span id="activity-indicator" class="activity-indicator" aria-hidden="true"></span>
+                  <span id="status-text">Choose an audio file, then load the model.</span>
+                </span>
+                <span class="status-meta">
+                  <span id="elapsed-time" hidden>0s</span>
+                  <span id="progress-label">0%</span>
+                </span>
+              </div>
+              <progress id="progress-bar" max="100" value="0">0%</progress>
+              <span id="progress-detail" class="progress-detail"></span>
+            </div>
+          </section>
+        </div>
+
+        <section class="card result-card" aria-labelledby="result-heading">
+          <div class="section-heading">
+            <div>
+              <span class="step">03</span>
+              <h2 id="result-heading">Transcript</h2>
+            </div>
+            <button id="copy-button" class="text-button" type="button" disabled>Copy text</button>
+          </div>
+          <textarea id="transcription" rows="12" readonly placeholder="Your transcription will appear here…"></textarea>
+          <div id="segments-panel" class="segments-panel" hidden>
+            <h3>Segments</h3>
+            <ol id="segments-list"></ol>
+          </div>
+        </section>
+      </div>
+
+      <footer>
+        Audio never leaves your browser.
+      </footer>
+    </main>
+
+    <script type="module" src="js/app.js"></script>
+  </body>
+</html>
