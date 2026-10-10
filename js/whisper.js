@@ -5,6 +5,7 @@ import {
   STRIDE_LENGTH_S,
   WASM_THREAD_FRACTION,
 } from "./config.js";
+import { AudioProgressStreamer } from "./progress.js";
 
 // A direct CDN ES-module import keeps this project build-free. Transformers.js
 // uses ONNX Runtime Web internally for both its WebGPU and WASM execution paths.
@@ -199,12 +200,8 @@ export async function transcribe(audio, options = {}, onProgress = () => {}) {
   }
 
   const duration = audio.length / 16_000;
-  const advance = CHUNK_LENGTH_S - 2 * STRIDE_LENGTH_S;
-  const totalChunks = duration <= CHUNK_LENGTH_S
-    ? 1
-    : 1 + Math.ceil((duration - CHUNK_LENGTH_S) / advance);
-  let completedChunks = 0;
-  let lastTokenCount = 0;
+  const streamer = new AudioProgressStreamer(duration, onProgress);
+  const { totalChunks } = streamer;
 
   console.info(`[Whisper] Starting transcription on ${activeBackend.toUpperCase()}`, {
     model: activeModel,
@@ -215,12 +212,7 @@ export async function transcribe(audio, options = {}, onProgress = () => {}) {
     ...(activeBackend === "wasm" ? { threads: wasmThreadInfo().active } : {}),
   });
 
-  onProgress({
-    phase: "start",
-    completedChunks,
-    totalChunks,
-    tokenCount: lastTokenCount,
-  });
+  streamer.report("start");
 
   const result = await transcriber(audio, {
     language: options.language || undefined,
@@ -235,22 +227,11 @@ export async function transcribe(audio, options = {}, onProgress = () => {}) {
     no_repeat_ngram_size: 3,
     repetition_penalty: 1.12,
     max_new_tokens: 160,
-    callback_function: (beams) => {
-      const tokenCount = beams?.[0]?.output_token_ids?.length ?? lastTokenCount;
-      if (tokenCount !== lastTokenCount) {
-        lastTokenCount = tokenCount;
-        onProgress({ phase: "tokens", completedChunks, totalChunks, tokenCount });
-      }
-    },
-    chunk_callback: () => {
-      completedChunks = Math.min(completedChunks + 1, totalChunks);
-      console.info(`[Whisper] Chunk ${completedChunks}/${totalChunks} complete (${Math.round(completedChunks / totalChunks * 100)}%)`);
-      onProgress({ phase: "chunk", completedChunks, totalChunks, tokenCount: lastTokenCount });
-    },
+    streamer,
   });
 
   console.info(`[Whisper] Transcription complete on ${activeBackend.toUpperCase()}`);
-  onProgress({ phase: "done", completedChunks: totalChunks, totalChunks, tokenCount: lastTokenCount });
+  streamer.report("done");
   return markLowQualityResult(result);
 }
 

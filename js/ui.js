@@ -12,6 +12,14 @@ const elements = {
     timestamps: document.querySelector("#timestamps-checkbox"),
     loadButton: document.querySelector("#load-model-button"),
     transcribeButton: document.querySelector("#transcribe-button"),
+    folderButton: document.querySelector("#folder-button"),
+    saveDestination: document.querySelector("#save-destination"),
+    queueList: document.querySelector("#queue-list"),
+    queueSummary: document.querySelector("#queue-summary"),
+    queuePanel: document.querySelector("#queue-panel"),
+    resultFileName: document.querySelector("#result-file-name"),
+    resultNote: document.querySelector("#result-note"),
+    downloadButton: document.querySelector("#download-button"),
     copyButton: document.querySelector("#copy-button"),
     status: document.querySelector("#status-text"),
     statusLine: document.querySelector(".status-line"),
@@ -20,6 +28,9 @@ const elements = {
     progress: document.querySelector("#progress-bar"),
     progressLabel: document.querySelector("#progress-label"),
     progressDetail: document.querySelector("#progress-detail"),
+    progressTrack: document.querySelector("#progress-track"),
+    queueProgress: document.querySelector("#queue-progress"),
+    queueProgressLabel: document.querySelector("#queue-progress-label"),
     backend: document.querySelector("#backend-badge"),
     transcription: document.querySelector("#transcription"),
     segmentsPanel: document.querySelector("#segments-panel"),
@@ -45,6 +56,7 @@ export function setActivity(active) {
     window.clearInterval(activityTimer);
     activityTimer = null;
     elements.statusLine.classList.toggle("working", active);
+    elements.progressTrack.classList.toggle("working", active);
     elements.elapsedTime.hidden = !active;
 
     if (!active) return;
@@ -69,10 +81,17 @@ export function updateProgress(percent) {
     elements.progressLabel.textContent = `${Math.round(bounded)}%`;
 }
 
+export function updateQueueProgress(items) {
+    const finished = items.filter((item) => item.status === "completed" || item.status === "failed").length;
+    const active = items.find((item) => !["queued", "completed", "failed"].includes(item.status));
+    const percent = items.length ? (finished + Math.min(active?.progress ?? 0, 99) / 100) / items.length * 100 : 0;
+    elements.queueProgress.value = percent;
+    elements.queueProgressLabel.textContent = `Queue · ${finished} of ${items.length} processed · ${Math.floor(percent)}%`;
+}
+
 export function enableButtons({ modelLoaded, fileReady, busy }) {
     elements.loadButton.disabled = busy || modelLoaded;
-    elements.transcribeButton.disabled = busy || !modelLoaded || !fileReady;
-    elements.fileInput.disabled = busy;
+    elements.transcribeButton.disabled = busy || !fileReady;
     elements.language.disabled = busy;
     elements.task.disabled = busy;
     elements.timestamps.disabled = busy;
@@ -104,11 +123,69 @@ function setTheme(theme) {
 
 export function showAudio(file, metadata, objectUrl) {
     elements.fileName.textContent = file.name;
-    elements.audioPlayer.src = objectUrl;
+    if (elements.audioPlayer.src !== objectUrl) elements.audioPlayer.src = objectUrl;
     elements.audioPanel.hidden = false;
-    elements.metaDuration.textContent = formatDuration(metadata.duration);
-    elements.metaRate.textContent = `${metadata.sampleRate.toLocaleString()} Hz`;
-    elements.metaChannels.textContent = String(metadata.channels);
+    elements.metaDuration.textContent = metadata ? formatDuration(metadata.duration) : "—";
+    elements.metaRate.textContent = metadata ? `${metadata.sampleRate.toLocaleString()} Hz` : "—";
+    elements.metaChannels.textContent = metadata ? String(metadata.channels) : "—";
+}
+
+const queueRows = new Map();
+
+/** Keep queue buttons stable while token progress updates, preserving focus. */
+export function renderQueue(items, selectedId, busy) {
+    elements.queuePanel.hidden = items.length === 0;
+    const completed = items.filter((item) => item.status === "completed").length;
+    elements.queueSummary.textContent = `${completed} of ${items.length} completed`;
+    const ids = new Set(items.map((item) => item.id));
+    for (const [id, row] of queueRows) {
+        if (!ids.has(id)) {
+            row.element.remove();
+            queueRows.delete(id);
+        }
+    }
+    for (const item of items) {
+        let row = queueRows.get(item.id);
+        if (!row) {
+            const element = document.createElement("li");
+            element.className = "queue-item";
+            const select = document.createElement("button");
+            select.type = "button";
+            select.className = "queue-select";
+            select.dataset.action = "select";
+            select.dataset.id = item.id;
+            const name = document.createElement("span");
+            name.className = "queue-name";
+            name.textContent = item.file.name;
+            const status = document.createElement("span");
+            status.className = "queue-status";
+            select.append(name, status);
+            const action = document.createElement("button");
+            action.type = "button";
+            action.className = "text-button queue-action";
+            action.dataset.id = item.id;
+            element.append(select, action);
+            elements.queueList.append(element);
+            row = { element, select, status, action };
+            queueRows.set(item.id, row);
+        }
+        row.element.dataset.status = item.status;
+        row.select.setAttribute("aria-pressed", String(item.id === selectedId));
+        row.select.setAttribute("aria-label", `View ${item.file.name}`);
+        row.status.textContent = {
+            queued: "Queued",
+            decoding: "Decoding audio…",
+            transcribing: `Transcribing · ${Math.round(item.progress)}%`,
+            saving: "Saving Markdown…",
+            completed: item.saveError ? "Ready · save manually" : "Completed · .md ready",
+            failed: "Failed · select for details",
+        }[item.status];
+        row.action.hidden = item.status !== "queued" && item.status !== "failed";
+        row.action.disabled = item.status === "failed" && busy;
+        row.action.dataset.action = item.status === "failed" ? "retry" : "remove";
+        row.action.textContent = item.status === "failed" ? "Retry" : "Remove";
+        row.action.setAttribute("aria-label", `${row.action.textContent} ${item.file.name}`);
+    }
 }
 
 function formatTime(seconds) {

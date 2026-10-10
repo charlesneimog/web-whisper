@@ -35,14 +35,19 @@
                 <span class="step">01</span>
                 <h2 id="audio-heading">Audio</h2>
               </div>
-              <span id="file-name" class="file-name">No file selected</span>
+              <span id="file-name" class="file-name">No files queued</span>
             </div>
 
             <label id="drop-zone" class="drop-zone" for="file-input">
-              <input id="file-input" type="file" accept="audio/*,.wav,.mp3,.ogg,.webm,.m4a,.aac,.flac">
+              <input id="file-input" type="file" multiple accept="audio/*,.wav,.mp3,.ogg,.oga,.webm,.m4a,.mp4,.aac,.flac" aria-label="Add audio files">
               <span class="upload-icon" aria-hidden="true">↑</span>
-              <span class="drop-copy"><strong>Drop audio here</strong><small>or click to browse</small></span>
+              <span class="drop-copy"><strong>Add audio to the queue</strong><small>Drop files or click to browse · select multiple</small></span>
             </label>
+
+            <div id="queue-panel" class="queue-panel" hidden>
+              <div class="queue-heading"><h3>Queue</h3><span id="queue-summary" aria-live="polite"></span></div>
+              <ol id="queue-list" class="queue-list" aria-label="Audio queue"></ol>
+            </div>
 
             <div id="audio-panel" class="audio-panel" hidden>
               <audio id="audio-player" controls preload="metadata"></audio>
@@ -100,22 +105,34 @@
 
             <div class="button-row">
               <button id="load-model-button" class="button secondary" type="button">Load model</button>
-              <button id="transcribe-button" class="button primary" type="button" disabled>Transcribe</button>
+              <button id="transcribe-button" class="button primary" type="button" disabled>Start queue</button>
+            </div>
+
+            <div class="save-options">
+              <button id="folder-button" class="text-button" type="button" hidden>Choose save folder</button>
+              <p id="save-destination">Each completed transcript downloads as a separate .md file. Allow multiple downloads when prompted, or choose a save folder.</p>
             </div>
 
             <div class="status-block" aria-live="polite" aria-atomic="true">
               <div class="status-line">
                 <span class="status-message">
                   <span id="activity-indicator" class="activity-indicator" aria-hidden="true"></span>
-                  <span id="status-text">Choose an audio file, then load the model.</span>
+                  <span id="status-text">Add audio files, then start the queue.</span>
                 </span>
                 <span class="status-meta">
                   <span id="elapsed-time" hidden>0s</span>
                   <span id="progress-label">0%</span>
                 </span>
               </div>
-              <progress id="progress-bar" max="100" value="0">0%</progress>
+              <div id="progress-track" class="progress-track">
+                <progress id="progress-bar" max="100" value="0" aria-label="Current file progress">0%</progress>
+                <span class="progress-activity" aria-hidden="true"></span>
+              </div>
               <span id="progress-detail" class="progress-detail"></span>
+              <div class="queue-progress-block">
+                <span id="queue-progress-label">Queue · 0 of 0 processed · 0%</span>
+                <progress id="queue-progress" max="100" value="0" aria-label="Overall queue progress">0%</progress>
+              </div>
             </div>
           </section>
         </div>
@@ -126,9 +143,14 @@
               <span class="step">03</span>
               <h2 id="result-heading">Transcript</h2>
             </div>
-            <button id="copy-button" class="text-button" type="button" disabled>Copy text</button>
+            <div class="result-actions">
+              <button id="download-button" class="text-button" type="button" disabled>Download .md</button>
+              <button id="copy-button" class="text-button" type="button" disabled>Copy text</button>
+            </div>
           </div>
+          <p id="result-file-name" class="result-file-name">Select a recording from the queue</p>
           <textarea id="transcription" rows="12" readonly placeholder="Your transcription will appear here…"></textarea>
+          <p id="result-note" class="result-note"></p>
           <div id="segments-panel" class="segments-panel" hidden>
             <h3>Segments</h3>
             <ol id="segments-list"></ol>
@@ -137,7 +159,7 @@
       </div>
 
       <footer>
-        Audio never leaves your browser.
+        Audio never leaves your browser. Keep this tab open until the queue finishes.
       </footer>
     </main>
 

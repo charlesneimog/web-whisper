@@ -1,41 +1,103 @@
 import { AUDIO_SAMPLE_RATE, DEFAULT_LANGUAGE } from "./config.js";
 import { decodeAudio, getAudioMetadata, mixToMono, resample } from "./audio.js";
 import { detectBackend, isModelLoaded, loadModel, transcribe } from "./whisper.js";
+import { AudioQueue } from "./queue.js";
+import { downloadMarkdown, markdownFileName, saveMarkdown, transcriptMarkdown } from "./markdown.js";
 import {
-    enableButtons,
-    getElements,
-    initTheme,
-    setActivity,
-    showAudio,
-    showResult,
-    updateBackend,
-    updateProgress,
-    updateStatus,
+    enableButtons, getElements, initTheme, renderQueue, setActivity,
+    showAudio, showResult, updateBackend, updateProgress, updateQueueProgress, updateStatus,
 } from "./ui.js";
 
 const ui = getElements();
 initTheme();
 const state = {
-    decodedAudio: null,
-    selectedFile: null,
+    selectedId: null,
     objectUrl: null,
     busy: false,
+    active: false,
+    directory: null,
+    followActive: false,
+    displayedResult: null,
 };
+const usedNames = new Set();
+const queue = new AudioQueue({
+    prepare: ensureModel,
+    process: processAudio,
+    save: saveTranscript,
+    onChange: refreshQueue,
+});
 
 ui.language.value = DEFAULT_LANGUAGE;
-
-function syncButtons() {
-    enableButtons({
-        modelLoaded: isModelLoaded(),
-        fileReady: Boolean(state.decodedAudio),
-        busy: state.busy,
-    });
+ui.folderButton.hidden = typeof window.showDirectoryPicker !== "function";
+if (ui.folderButton.hidden) {
+    ui.saveDestination.textContent = "Each completed transcript downloads as a separate .md file. Allow multiple downloads when prompted. You can also download each transcript from the queue.";
 }
 
-function setBusy(busy) {
-    state.busy = busy;
-    setActivity(busy);
+function syncButtons() {
+    const busy = state.busy || queue.running;
+    const pending = queue.items.filter((item) => item.status === "queued").length;
+    enableButtons({ modelLoaded: isModelLoaded(), fileReady: pending > 0, busy });
+    ui.transcribeButton.textContent = queue.running ? "Processing…" : `Start queue${pending ? ` (${pending})` : ""}`;
+    ui.folderButton.disabled = busy;
+    ui.downloadButton.disabled = !queue.items.find((item) => item.id === state.selectedId)?.markdown;
+    if (state.active !== busy) {
+        state.active = busy;
+        setActivity(busy);
+    }
+}
+
+function refreshQueue() {
+    const active = queue.items.find((item) => !["queued", "completed", "failed"].includes(item.status));
+    if (state.followActive && active && active.id !== state.selectedId) selectItem(active.id);
+    if (state.selectedId !== null && !queue.items.some((item) => item.id === state.selectedId)) {
+        selectItem(queue.items[0]?.id ?? null);
+    }
+    renderQueue(queue.items, state.selectedId, state.busy || queue.running);
+    updateQueueProgress(queue.items);
+    const selected = queue.items.find((item) => item.id === state.selectedId);
+    if (selected) {
+        if (selected.metadata) showAudio(selected.file, selected.metadata, state.objectUrl);
+        if (state.displayedResult !== selected.result) {
+            state.displayedResult = selected.result;
+            showResult(selected.result);
+        }
+        ui.resultNote.textContent = selected.error || (selected.saveError
+            ? `Automatic saving failed: ${selected.saveError} Use Download .md to save it.`
+            : selected.savedAs || (selected.status === "queued" ? "Waiting in queue." : "Processing audio…"));
+        ui.resultNote.classList.toggle("error", Boolean(selected.error || selected.saveError));
+    }
     syncButtons();
+}
+
+function selectItem(id) {
+    const item = queue.items.find((entry) => entry.id === id);
+    if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+    state.selectedId = item?.id ?? null;
+    state.objectUrl = item ? URL.createObjectURL(item.file) : null;
+    state.displayedResult = item?.result ?? null;
+    ui.resultFileName.textContent = item?.file.name ?? "Select a recording from the queue";
+    showResult(item?.result ?? "");
+    if (item) showAudio(item.file, item.metadata, state.objectUrl);
+    else {
+        ui.fileName.textContent = "No files queued";
+        ui.audioPlayer.removeAttribute("src");
+        ui.audioPanel.hidden = true;
+        ui.resultNote.textContent = "";
+        ui.resultNote.classList.remove("error");
+    }
+}
+
+function addFiles(files) {
+    if (!files?.length) return;
+    const added = queue.add(files);
+    if (state.selectedId === null) selectItem(added[0].id);
+    refreshQueue();
+    if (!state.busy && !queue.running) {
+        updateProgress(0);
+        updateStatus("Audio queued. Start the queue when you’re ready.", {
+            detail: "The model loads automatically. Each recording saves to its own Markdown file.",
+        });
+    }
 }
 
 function bytes(value) {
@@ -63,57 +125,8 @@ function friendlyError(error, context) {
     return context === "model" ? `The model could not be loaded: ${raw}` : raw;
 }
 
-/** Decode a newly selected file once, retaining its AudioBuffer for transcription. */
-async function selectFile(file) {
-    if (!file) return;
-    setBusy(true);
-    updateProgress(null);
-    updateStatus("Decoding audio…", { detail: file.name });
-    try {
-        const decoded = await decodeAudio(file);
-        if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
-        state.objectUrl = URL.createObjectURL(file);
-        state.selectedFile = file;
-        state.decodedAudio = decoded;
-        showAudio(file, getAudioMetadata(decoded), state.objectUrl);
-        updateProgress(0);
-        updateStatus(
-            isModelLoaded()
-                ? "Audio ready. Start transcription when you’re ready."
-                : "Audio ready. Load the model to continue.",
-        );
-    } catch (error) {
-        state.selectedFile = null;
-        state.decodedAudio = null;
-        updateProgress(0);
-        updateStatus(friendlyError(error, "audio"), { error: true });
-    } finally {
-        setBusy(false);
-    }
-}
-
-ui.fileInput.addEventListener("change", () => selectFile(ui.fileInput.files?.[0]));
-
-for (const eventName of ["dragenter", "dragover"]) {
-    ui.dropZone.addEventListener(eventName, (event) => {
-        event.preventDefault();
-        if (!state.busy) ui.dropZone.classList.add("dragging");
-    });
-}
-
-for (const eventName of ["dragleave", "drop"]) {
-    ui.dropZone.addEventListener(eventName, (event) => {
-        event.preventDefault();
-        ui.dropZone.classList.remove("dragging");
-    });
-}
-
-ui.dropZone.addEventListener("drop", (event) => {
-    if (!state.busy) selectFile(event.dataTransfer?.files?.[0]);
-});
-
-ui.loadButton.addEventListener("click", async () => {
-    setBusy(true);
+async function ensureModel() {
+    if (isModelLoaded()) return;
     updateProgress(null);
     updateStatus("Loading model…", { detail: "Checking the browser cache and model repository." });
     try {
@@ -138,97 +151,157 @@ ui.loadButton.addEventListener("click", async () => {
         updateBackend(info.backend, false, info.threads?.active);
         updateProgress(100);
         updateStatus("Model ready.", {
-            detail: `${info.model}${
-                info.threads ? ` · ${info.threads.active} CPU thread${info.threads.active === 1 ? "" : "s"}` : ""
-            } · ${
-                info.persistent
-                    ? "Saved in persistent browser cache for future visits."
-                    : "Saved in browser cache for future visits."
-            }`,
+            detail: `${info.model} · Saved in ${info.persistent ? "persistent " : ""}browser cache for future visits.`,
         });
     } catch (error) {
-        updateProgress(0);
-        updateStatus(friendlyError(error, "model"), { error: true });
+        throw new Error(friendlyError(error, "model"), { cause: error });
+    }
+}
+
+/** Decode only the current recording; release its PCM buffers when this job ends. */
+async function processAudio(item, update) {
+    let context = "audio";
+    try {
+        updateProgress(null);
+        updateStatus("Decoding audio…", { detail: item.file.name });
+        const decoded = await decodeAudio(item.file);
+        const metadata = getAudioMetadata(decoded);
+        update({ metadata });
+        const mono = mixToMono(decoded);
+        let prepared = mono;
+        if (decoded.sampleRate !== AUDIO_SAMPLE_RATE) {
+            updateStatus("Resampling…", { detail: item.file.name });
+            prepared = await resample(mono, decoded.sampleRate, AUDIO_SAMPLE_RATE);
+        }
+        context = "inference";
+        update({ status: "transcribing" });
+        updateProgress(null);
+        updateStatus("Running inference…", { detail: item.file.name });
+        const options = {
+            language: ui.language.value,
+            task: ui.task.value,
+            returnTimestamps: ui.timestamps.checked,
+        };
+        const result = await transcribe(prepared, options, (progress) => {
+            const percent = progress.percent;
+            update({ progress: percent });
+            updateProgress(percent);
+            const index = queue.items.indexOf(item) + 1;
+            updateStatus(
+                progress.phase === "start" ? "Preparing audio features…"
+                    : progress.completedChunks === progress.totalChunks
+                    ? "Finalizing transcript…"
+                    : `Transcribing file ${index} of ${queue.items.length}…`,
+                { detail: `${item.file.name} · ${progress.completedSeconds.toFixed(1)} / ${progress.duration.toFixed(1)}s complete · ${progress.tokenCount} tokens in current segment` },
+            );
+        });
+        if (result?.lowQuality) {
+            throw new Error("The model detected an unreliable transcript. Choose the spoken language explicitly, check the recording, and retry this file.");
+        }
+        return {
+            result,
+            metadata,
+            markdown: transcriptMarkdown(item.file.name, result, options),
+            outputName: item.outputName || markdownFileName(item.file.name, usedNames),
+        };
+    } catch (error) {
+        throw new Error(friendlyError(error, context), { cause: error });
+    }
+}
+
+async function saveTranscript(item) {
+    updateStatus("Saving Markdown…", { detail: item.file.name });
+    if (state.directory) {
+        const name = await saveMarkdown(state.directory, item.outputName, item.markdown);
+        return `Saved ${name} to ${state.directory.name}.`;
+    }
+    downloadMarkdown(item.outputName, item.markdown);
+    return `Download requested: ${item.outputName}.`;
+}
+
+ui.fileInput.addEventListener("change", () => {
+    addFiles(ui.fileInput.files);
+    ui.fileInput.value = "";
+});
+
+for (const eventName of ["dragenter", "dragover"]) {
+    ui.dropZone.addEventListener(eventName, (event) => {
+        event.preventDefault();
+        ui.dropZone.classList.add("dragging");
+    });
+}
+for (const eventName of ["dragleave", "drop"]) {
+    ui.dropZone.addEventListener(eventName, (event) => {
+        event.preventDefault();
+        ui.dropZone.classList.remove("dragging");
+    });
+}
+ui.dropZone.addEventListener("drop", (event) => addFiles(event.dataTransfer?.files));
+
+ui.queueList.addEventListener("click", (event) => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const id = Number(button.dataset.id);
+    if (button.dataset.action === "select") {
+        state.followActive = false;
+        selectItem(id);
+        refreshQueue();
+    } else if (button.dataset.action === "remove") queue.remove(id);
+    else if (button.dataset.action === "retry") queue.retry(id);
+});
+
+ui.folderButton.addEventListener("click", async () => {
+    state.busy = true;
+    syncButtons();
+    try {
+        state.directory = await window.showDirectoryPicker({ mode: "readwrite" });
+        ui.saveDestination.textContent = `Save each Markdown file to: ${state.directory.name}`;
+        ui.folderButton.textContent = "Change folder";
+    } catch (error) {
+        if (error.name !== "AbortError") updateStatus(`Could not choose a save folder: ${error.message}`, { error: true });
     } finally {
-        setBusy(false);
+        state.busy = false;
+        refreshQueue();
+    }
+});
+
+ui.loadButton.addEventListener("click", async () => {
+    state.busy = true;
+    syncButtons();
+    try {
+        await ensureModel();
+    } catch (error) {
+        updateProgress(0);
+        updateStatus(error.message, { error: true });
+    } finally {
+        state.busy = false;
+        refreshQueue();
     }
 });
 
 ui.transcribeButton.addEventListener("click", async () => {
-    if (!state.decodedAudio || !isModelLoaded()) return;
-    setBusy(true);
-    showResult("");
-    updateProgress(2);
-    updateStatus("Preparing audio…");
-
+    if (state.busy || queue.running) return;
+    state.followActive = true;
     try {
-        const mono = mixToMono(state.decodedAudio);
-        let prepared = mono;
-        if (state.decodedAudio.sampleRate !== AUDIO_SAMPLE_RATE) {
-            updateProgress(6);
-            updateStatus("Resampling…", {
-                detail: `${state.decodedAudio.sampleRate.toLocaleString()} Hz → ${AUDIO_SAMPLE_RATE.toLocaleString()} Hz`,
-            });
-            prepared = await resample(mono, state.decodedAudio.sampleRate, AUDIO_SAMPLE_RATE);
-        }
-
-        updateProgress(null);
-        updateStatus("Running inference…", { detail: "The first chunk can take a little longer." });
-        const result = await transcribe(
-            prepared,
-            {
-                language: ui.language.value,
-                task: ui.task.value,
-                returnTimestamps: ui.timestamps.checked,
-            },
-            (progress) => {
-                const percent = (progress.completedChunks / progress.totalChunks) * 100;
-                if (progress.phase === "start") {
-                    updateProgress(0);
-                    updateStatus(`Processing chunk 1 of ${progress.totalChunks}…`, {
-                        detail: `0 of ${progress.totalChunks} chunks complete · 0%`,
-                    });
-                } else if (progress.phase === "tokens") {
-                    updateProgress(percent);
-                    updateStatus(
-                        `Decoding chunk ${Math.min(progress.completedChunks + 1, progress.totalChunks)} of ${progress.totalChunks}…`,
-                        {
-                            detail: `${progress.completedChunks} of ${progress.totalChunks} chunks complete · ${Math.round(percent)}% · ${progress.tokenCount} tokens`,
-                        },
-                    );
-                } else if (progress.phase === "chunk") {
-                    updateProgress(percent);
-                    const nextChunk = Math.min(progress.completedChunks + 1, progress.totalChunks);
-                    updateStatus(
-                        progress.completedChunks === progress.totalChunks
-                            ? "Finalizing transcript…"
-                            : `Processing chunk ${nextChunk} of ${progress.totalChunks}…`,
-                        {
-                            detail: `${progress.completedChunks} of ${progress.totalChunks} chunks complete · ${Math.round(percent)}%`,
-                        },
-                    );
-                }
-            },
-        );
-
-        showResult(result);
-        updateProgress(100);
-        if (result?.lowQuality) {
-            updateStatus("The model detected a repetitive, unreliable transcript.", {
-                error: true,
-                detail: "Choose the spoken language explicitly and check that the recording contains clear speech, then try again.",
-            });
-        } else {
-            updateStatus("Finished.", {
-                detail: `Processed ${(prepared.length / AUDIO_SAMPLE_RATE).toFixed(1)} seconds of audio locally.`,
-            });
-        }
+        await queue.run();
+        const completed = queue.items.filter((item) => item.status === "completed").length;
+        const failed = queue.items.filter((item) => item.status === "failed").length;
+        const unsaved = queue.items.filter((item) => item.saveError).length;
+        const lastItem = queue.items.at(-1);
+        updateProgress(lastItem?.status === "failed" ? lastItem.progress : 100);
+        updateStatus(failed || unsaved ? "Queue finished with issues." : "Queue finished.", {
+            error: Boolean(failed || unsaved),
+            detail: `${completed} completed · ${failed} failed${unsaved ? ` · ${unsaved} need manual saving` : ""}`,
+        });
     } catch (error) {
         updateProgress(0);
-        updateStatus(friendlyError(error, "inference"), { error: true });
-    } finally {
-        setBusy(false);
+        updateStatus(error.message, { error: true });
     }
+});
+
+ui.downloadButton.addEventListener("click", () => {
+    const item = queue.items.find((entry) => entry.id === state.selectedId);
+    if (item?.markdown) downloadMarkdown(item.outputName, item.markdown);
 });
 
 ui.copyButton.addEventListener("click", async () => {
@@ -236,22 +309,24 @@ ui.copyButton.addEventListener("click", async () => {
         await navigator.clipboard.writeText(ui.transcription.value);
         const previous = ui.copyButton.textContent;
         ui.copyButton.textContent = "Copied";
-        window.setTimeout(() => {
-            ui.copyButton.textContent = previous;
-        }, 1_200);
+        window.setTimeout(() => { ui.copyButton.textContent = previous; }, 1_200);
     } catch {
         ui.transcription.select();
         updateStatus("Select the transcript and copy it manually.");
     }
 });
 
-window.addEventListener("beforeunload", () => {
+window.addEventListener("beforeunload", (event) => {
+    if (queue.running) {
+        event.preventDefault();
+        event.returnValue = "";
+    }
+});
+window.addEventListener("pagehide", () => {
     if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
 });
 
-// Backend detection is lightweight; the model itself is never loaded until click.
 detectBackend()
     .then(updateBackend)
     .catch(() => updateStatus("This browser cannot run WebGPU or WASM inference.", { error: true }));
-
-syncButtons();
+refreshQueue();
