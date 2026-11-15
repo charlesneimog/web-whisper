@@ -185,6 +185,7 @@ select {
 select:focus, textarea:focus { border-color: var(--text); }
 .checkbox-label { display: flex; align-items: center; gap: 8px; grid-column: 1 / -1; cursor: pointer; color: var(--muted); font-size: 0.76rem; }
 .checkbox-label input { width: 15px; height: 15px; margin: 0; accent-color: var(--text); }
+.settings-help { margin: 9px 0 0; color: var(--muted); font-size: 0.68rem; line-height: 1.45; }
 
 .button-row { display: grid; margin-top: 12px; grid-template-columns: 1fr 1fr; gap: 8px; }
 .button { height: 38px; cursor: pointer; border: 1px solid var(--text); border-radius: 7px; padding: 0 12px; font-size: 0.78rem; font-weight: 650; }

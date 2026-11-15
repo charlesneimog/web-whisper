@@ -9,6 +9,8 @@ const elements = {
     metaChannels: document.querySelector("#meta-channels"),
     language: document.querySelector("#language-select"),
     task: document.querySelector("#task-select"),
+    processingMode: document.querySelector("#processing-mode-select"),
+    threadCount: document.querySelector("#thread-count-select"),
     timestamps: document.querySelector("#timestamps-checkbox"),
     loadButton: document.querySelector("#load-model-button"),
     transcribeButton: document.querySelector("#transcribe-button"),
@@ -94,6 +96,8 @@ export function enableButtons({ modelLoaded, fileReady, busy }) {
     elements.transcribeButton.disabled = busy || !fileReady;
     elements.language.disabled = busy;
     elements.task.disabled = busy;
+    elements.processingMode.disabled = busy;
+    elements.threadCount.disabled = busy || modelLoaded;
     elements.timestamps.disabled = busy;
 }
 
@@ -126,8 +130,8 @@ export function showAudio(file, metadata, objectUrl) {
     if (elements.audioPlayer.src !== objectUrl) elements.audioPlayer.src = objectUrl;
     elements.audioPanel.hidden = false;
     elements.metaDuration.textContent = metadata ? formatDuration(metadata.duration) : "—";
-    elements.metaRate.textContent = metadata ? `${metadata.sampleRate.toLocaleString()} Hz` : "—";
-    elements.metaChannels.textContent = metadata ? String(metadata.channels) : "—";
+    elements.metaRate.textContent = Number.isFinite(metadata?.sampleRate) ? `${metadata.sampleRate.toLocaleString()} Hz` : "—";
+    elements.metaChannels.textContent = Number.isFinite(metadata?.channels) ? String(metadata.channels) : "—";
 }
 
 const queueRows = new Map();
@@ -175,6 +179,7 @@ export function renderQueue(items, selectedId, busy) {
         row.status.textContent = {
             queued: "Queued",
             decoding: "Decoding audio…",
+            streaming: `Low-memory decode · ${Math.round(item.progress)}%`,
             transcribing: `Transcribing · ${Math.round(item.progress)}%`,
             saving: "Saving Markdown…",
             completed: item.saveError ? "Ready · save manually" : "Completed · .md ready",

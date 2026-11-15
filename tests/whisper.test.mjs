@@ -28,10 +28,17 @@ test("Whisper uses supported streamer events for every window and preserves infe
         return { text: "A clear transcript.", chunks: [{ timestamp: [0, 2], text: "A clear transcript." }] };
     };
     try {
-        const { loadModel, transcribe, isModelLoaded } = await import("../js/whisper.js?streamer-test");
+        const {
+            configureWasmThreads, getWasmThreadInfo, loadModel, transcribe, isModelLoaded,
+        } = await import("../js/whisper.js?streamer-test");
         assert.equal(isModelLoaded(), false);
         await assert.rejects(transcribe(new Float32Array(1)), /Load the model/);
+        assert.equal(configureWasmThreads(1).requested, 1);
+        assert.equal(getWasmThreadInfo().requested, 1);
         await loadModel();
+        if (getWasmThreadInfo().logicalProcessors > 1) {
+            assert.throws(() => configureWasmThreads(2), /cannot be changed/);
+        }
         const events = [];
         const result = await transcribe(new Float32Array(60 * 16_000), {
             language: "portuguese", task: "translate", returnTimestamps: true,

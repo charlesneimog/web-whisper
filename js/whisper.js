@@ -1,9 +1,9 @@
 import {
   BACKEND_PREFERENCE,
   CHUNK_LENGTH_S,
+  DEFAULT_WASM_THREADS,
   MODEL_CONFIG,
   STRIDE_LENGTH_S,
-  WASM_THREAD_FRACTION,
 } from "./config.js";
 import { AudioProgressStreamer } from "./progress.js";
 
@@ -20,8 +20,23 @@ env.useBrowserCache = true;
 env.allowRemoteModels = true;
 
 const logicalProcessors = Math.max(1, Number(navigator.hardwareConcurrency) || 2);
-const requestedWasmThreads = Math.max(1, Math.floor(logicalProcessors * WASM_THREAD_FRACTION));
+let requestedWasmThreads = Math.min(logicalProcessors, DEFAULT_WASM_THREADS);
 env.backends.onnx.wasm.numThreads = requestedWasmThreads;
+
+/** Configure ONNX before pipeline initialization; runtimes cannot resize later. */
+export function configureWasmThreads(value) {
+  const threads = Math.max(1, Math.min(logicalProcessors, Math.floor(Number(value) || 1)));
+  if ((transcriber || loadingPromise) && threads !== requestedWasmThreads) {
+    throw new Error("Thread count cannot be changed after the model has started loading. Reload the page to choose another value.");
+  }
+  requestedWasmThreads = threads;
+  env.backends.onnx.wasm.numThreads = threads;
+  return wasmThreadInfo();
+}
+
+export function getWasmThreadInfo() {
+  return wasmThreadInfo();
+}
 
 function wasmThreadInfo() {
   const supported = globalThis.crossOriginIsolated === true

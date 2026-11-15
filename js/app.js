@@ -1,6 +1,13 @@
-import { AUDIO_SAMPLE_RATE, DEFAULT_LANGUAGE } from "./config.js";
-import { decodeAudio, getAudioMetadata, mixToMono, resample } from "./audio.js";
-import { detectBackend, isModelLoaded, loadModel, transcribe } from "./whisper.js";
+import {
+    AUDIO_SAMPLE_RATE, DEFAULT_LANGUAGE, LONG_AUDIO_THRESHOLD_S, STREAM_BATCH_LENGTH_S,
+} from "./config.js";
+import {
+    decodeAudio, getAudioMetadata, mixToMono, openLowMemoryAudio, primeLowMemoryAudio,
+    probeAudio, resample, suspendLowMemoryAudio,
+} from "./audio.js";
+import {
+    configureWasmThreads, detectBackend, getWasmThreadInfo, isModelLoaded, loadModel, transcribe,
+} from "./whisper.js";
 import { AudioQueue } from "./queue.js";
 import { downloadMarkdown, markdownFileName, saveMarkdown, transcriptMarkdown } from "./markdown.js";
 import {
@@ -18,6 +25,7 @@ const state = {
     directory: null,
     followActive: false,
     displayedResult: null,
+    wakeLock: null,
 };
 const usedNames = new Set();
 const queue = new AudioQueue({
@@ -28,6 +36,16 @@ const queue = new AudioQueue({
 });
 
 ui.language.value = DEFAULT_LANGUAGE;
+const initialThreadInfo = getWasmThreadInfo();
+const selectableThreads = initialThreadInfo.supported ? initialThreadInfo.logicalProcessors : 1;
+const recommendedThreads = initialThreadInfo.supported ? initialThreadInfo.requested : 1;
+for (let threads = 1; threads <= selectableThreads; threads += 1) {
+    const option = document.createElement("option");
+    option.value = String(threads);
+    option.textContent = `${threads} thread${threads === 1 ? "" : "s"}${threads === recommendedThreads ? " (recommended)" : ""}`;
+    option.selected = threads === recommendedThreads;
+    ui.threadCount.append(option);
+}
 ui.folderButton.hidden = typeof window.showDirectoryPicker !== "function";
 if (ui.folderButton.hidden) {
     ui.saveDestination.textContent = "Each completed transcript downloads as a separate .md file. Allow multiple downloads when prompted. You can also download each transcript from the queue.";
@@ -113,7 +131,7 @@ function friendlyError(error, context) {
     if (context === "model" && (typeof error === "number" || /^\d+$/.test(raw))) {
         return "ONNX Runtime could not initialize the model. The browser may be low on memory; close other tabs and try loading it again.";
     }
-    if (message.includes("out of memory") || message.includes("allocation") || message.includes("memory")) {
+    if (message.includes("out of memory") || message.includes("allocation failed") || message.includes("memory limit")) {
         return "The model ran out of memory. Close other tabs, try a shorter recording, or use a smaller model in config.js.";
     }
     if (message.includes("fetch") || message.includes("network") || message.includes("download")) {
@@ -126,6 +144,7 @@ function friendlyError(error, context) {
 }
 
 async function ensureModel() {
+    configureWasmThreads(ui.threadCount.value);
     if (isModelLoaded()) return;
     updateProgress(null);
     updateStatus("Loading model…", { detail: "Checking the browser cache and model repository." });
@@ -158,10 +177,131 @@ async function ensureModel() {
     }
 }
 
+function shouldUseLowMemory(duration) {
+    if (ui.processingMode.value === "low-memory") return true;
+    if (ui.processingMode.value === "fast") return false;
+    return duration >= LONG_AUDIO_THRESHOLD_S;
+}
+
+function shiftedChunks(result, offsetSeconds) {
+    if (!Array.isArray(result?.chunks)) return [];
+    return result.chunks.map((chunk) => ({
+        ...chunk,
+        timestamp: (chunk.timestamp ?? []).map((time) => Number.isFinite(time) ? time + offsetSeconds : time),
+    }));
+}
+
+const yieldToBrowser = () => new Promise((resolve) => window.setTimeout(resolve, 50));
+
+async function requestWakeLock() {
+    if (document.visibilityState !== "visible" || !navigator.wakeLock?.request) return;
+    if (state.wakeLock && !state.wakeLock.released) return;
+    state.wakeLock = await navigator.wakeLock.request("screen").catch(() => null);
+}
+
+/** Decode and infer a bounded five-minute batch at a time. */
+async function processLowMemoryAudio(item, metadata, options, update) {
+    const decoder = await openLowMemoryAudio(item.file);
+    metadata = decoder.metadata;
+    update({ metadata, status: "streaming" });
+    const textParts = [];
+    const chunks = [];
+    let omittedBatches = 0;
+    let transcribedSeconds = 0;
+
+    try {
+        for (;;) {
+            updateProgress(transcribedSeconds / metadata.duration * 100);
+            updateStatus("Decoding a low-memory batch…", {
+                detail: `${item.file.name} · playback runs in real time and pauses during inference`,
+            });
+            const batch = await decoder.read(STREAM_BATCH_LENGTH_S, (capture) => {
+                update({ status: "streaming" });
+                updateStatus("Decoding a low-memory batch…", {
+                    detail: `${item.file.name} · captured ${capture.seconds.toFixed(1)} / ${capture.duration.toFixed(1)}s · bounded memory`,
+                });
+                updateProgress(transcribedSeconds / capture.duration * 100);
+            });
+            if (!batch) break;
+
+            update({ status: "transcribing" });
+            updateStatus("Transcribing the captured batch…", {
+                detail: `${item.file.name} · ${batch.startSeconds.toFixed(1)}–${batch.endSeconds.toFixed(1)}s`,
+            });
+            let prepared = batch.samples;
+            if (metadata.sampleRate !== AUDIO_SAMPLE_RATE) {
+                prepared = await resample(prepared, metadata.sampleRate, AUDIO_SAMPLE_RATE);
+            }
+            const result = await transcribe(prepared, options, (progress) => {
+                const completedSeconds = Math.min(
+                    batch.endSeconds,
+                    batch.startSeconds + progress.completedSeconds,
+                );
+                const percent = completedSeconds / metadata.duration * 100;
+                update({ progress: percent });
+                updateProgress(percent);
+                updateStatus(
+                    progress.completedChunks === progress.totalChunks
+                        ? "Finalizing the current batch…"
+                        : "Transcribing a low-memory batch…",
+                    { detail: `${item.file.name} · ${completedSeconds.toFixed(1)} / ${metadata.duration.toFixed(1)}s complete · ${progress.tokenCount} tokens in current segment` },
+                );
+            });
+
+            if (result?.lowQuality) {
+                omittedBatches += 1;
+            } else {
+                const text = String(result?.text ?? "").trim();
+                if (text) textParts.push(text);
+                chunks.push(...shiftedChunks(result, batch.startSeconds));
+                update({ result: { text: textParts.join(" "), chunks: [...chunks] } });
+            }
+            transcribedSeconds = batch.endSeconds;
+            // Drop the batch Float32Array before the next capture and give the
+            // renderer/GC a turn after sustained inference.
+            await yieldToBrowser();
+        }
+    } finally {
+        decoder.close();
+    }
+
+    if (!textParts.length && omittedBatches) {
+        throw new Error("The model detected an unreliable transcript in every audio batch. Choose the spoken language explicitly, check the recording, and retry this file.");
+    }
+    return {
+        result: { text: textParts.join(" ").trim(), chunks, omittedBatches },
+        metadata,
+    };
+}
+
 /** Decode only the current recording; release its PCM buffers when this job ends. */
 async function processAudio(item, update) {
     let context = "audio";
     try {
+        const options = {
+            language: ui.language.value,
+            task: ui.task.value,
+            returnTimestamps: ui.timestamps.checked,
+        };
+
+        let probed = null;
+        if (ui.processingMode.value !== "fast") {
+            updateProgress(null);
+            updateStatus("Reading audio metadata…", { detail: item.file.name });
+            probed = await probeAudio(item.file);
+            update({ metadata: probed });
+        }
+
+        if (probed && shouldUseLowMemory(probed.duration)) {
+            context = "inference";
+            const processed = await processLowMemoryAudio(item, probed, options, update);
+            return {
+                ...processed,
+                markdown: transcriptMarkdown(item.file.name, processed.result, options),
+                outputName: item.outputName || markdownFileName(item.file.name, usedNames),
+            };
+        }
+
         updateProgress(null);
         updateStatus("Decoding audio…", { detail: item.file.name });
         const decoded = await decodeAudio(item.file);
@@ -177,11 +317,6 @@ async function processAudio(item, update) {
         update({ status: "transcribing" });
         updateProgress(null);
         updateStatus("Running inference…", { detail: item.file.name });
-        const options = {
-            language: ui.language.value,
-            task: ui.task.value,
-            returnTimestamps: ui.timestamps.checked,
-        };
         const result = await transcribe(prepared, options, (progress) => {
             const percent = progress.percent;
             update({ progress: percent });
@@ -282,7 +417,10 @@ ui.loadButton.addEventListener("click", async () => {
 ui.transcribeButton.addEventListener("click", async () => {
     if (state.busy || queue.running) return;
     state.followActive = true;
+    // Prime the media context during the click even if model loading follows.
+    primeLowMemoryAudio().catch(() => {});
     try {
+        await requestWakeLock();
         await queue.run();
         const completed = queue.items.filter((item) => item.status === "completed").length;
         const failed = queue.items.filter((item) => item.status === "failed").length;
@@ -296,6 +434,10 @@ ui.transcribeButton.addEventListener("click", async () => {
     } catch (error) {
         updateProgress(0);
         updateStatus(error.message, { error: true });
+    } finally {
+        await state.wakeLock?.release?.().catch(() => {});
+        state.wakeLock = null;
+        await suspendLowMemoryAudio().catch(() => {});
     }
 });
 
@@ -325,8 +467,11 @@ window.addEventListener("beforeunload", (event) => {
 window.addEventListener("pagehide", () => {
     if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
 });
+document.addEventListener("visibilitychange", () => {
+    if (queue.running && document.visibilityState === "visible") requestWakeLock();
+});
 
 detectBackend()
-    .then(updateBackend)
+    .then((backend) => updateBackend(backend, false, backend === "wasm" ? getWasmThreadInfo().active : 1))
     .catch(() => updateStatus("This browser cannot run WebGPU or WASM inference.", { error: true }));
 refreshQueue();

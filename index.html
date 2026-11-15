@@ -97,11 +97,24 @@
             </select>
           </label>
 
+          <label>Processing
+            <select id="processing-mode-select">
+              <option value="auto" selected>Automatic (recommended)</option>
+              <option value="low-memory">Low memory (slow)</option>
+              <option value="fast">Fast (more memory)</option>
+            </select>
+          </label>
+
+          <label>CPU threads
+            <select id="thread-count-select" aria-describedby="thread-help"></select>
+          </label>
+
           <label class="checkbox-label" title="Include segment timestamps">
             <input id="timestamps-checkbox" type="checkbox">
             <span>Show timestamps</span>
           </label>
             </div>
+            <p id="thread-help" class="settings-help">Low-memory mode captures five minutes at a time in real time, then pauses to transcribe it. Fewer CPU threads keep the browser more responsive.</p>
 
             <div class="button-row">
               <button id="load-model-button" class="button secondary" type="button">Load model</button>
